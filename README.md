@@ -87,6 +87,25 @@ Human output is limited by --max-findings (default 20). --json lists every recor
 
 No uploads, paid generation, model authentication, downloads or schema dereferencing. Tests use synthetic fixtures.
 
+### Property coverage
+
+Add `--coverage` for aggregate counts in either output format:
+
+```sh
+python output_check.py examples/contract.json examples/batch.ndjson --ndjson --coverage --json
+```
+
+The `coverage` keys are sorted JSON Pointers **into the contract**, so all
+array items share one path. For example, `/properties/assigned_to` is optional
+and absent in all three example records. A property is counted once per
+containing object. An absent parent or an unparseable line provides no child
+observations. Explicit nulls count as both present and null.
+
+`failed` counts occurrences that failed validation (including invalid children)
+once each, plus missing required properties. A failure can count at more than
+one level, so these numbers need not sum to the finding count. No response
+values are included in coverage. Omitting the flag keeps the original report.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md), [ROADMAP.md](ROADMAP.md), and [SECURITY.md](SECURITY.md). MIT licensed.

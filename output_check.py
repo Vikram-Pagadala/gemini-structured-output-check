@@ -1,5 +1,6 @@
 """Validate saved JSON or NDJSON model outputs against a small local contract."""
 import argparse
+from collections import Counter, defaultdict
 from decimal import Decimal
 import json
 from pathlib import Path
@@ -164,7 +165,7 @@ def json_equal(a, b):
     return a == b
 
 
-def validate(value, schema, path=""):
+def validate(value, schema, path="", *, counts=None, schema_path=""):
     """Return deterministic findings containing paths, not record values."""
     findings = []
 
@@ -178,12 +179,21 @@ def validate(value, schema, path=""):
     if "enum" in schema and not any(json_equal(value, x) for x in schema["enum"]):
         add("enum", "value is outside the declared enum")
     if isinstance(value, dict):
+        if counts is not None:
+            counts[schema_path]["objects"] += 1
         properties = schema.get("properties", {})
         for key in sorted(set(schema.get("required", [])) - value.keys()):
             add("required", "required property missing", pointer(path, key))
         for key in sorted(value):
             if key in properties:
-                findings.extend(validate(value[key], properties[key], pointer(path, key)))
+                field = pointer(schema_path + "/properties", key) if counts is not None else ""
+                errors = validate(value[key], properties[key], pointer(path, key),
+                                  counts=counts, schema_path=field)
+                if counts is not None:
+                    counts[field]["present"] += 1
+                    counts[field]["null"] += value[key] is None
+                    counts[field]["failed"] += bool(errors)
+                findings.extend(errors)
             elif schema.get("additionalProperties", True) is False:
                 add("additional-property", "property is not declared", pointer(path, key))
     elif isinstance(value, list):
@@ -192,27 +202,57 @@ def validate(value, schema, path=""):
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             add("max-items", "array contains more items than maxItems")
         for index, element in enumerate(value):
-            findings.extend(validate(element, schema["items"], pointer(path, index)))
+            findings.extend(validate(element, schema["items"], pointer(path, index),
+                                     counts=counts, schema_path=schema_path + "/items"))
     return findings
 
 
-def audit(schema, source, ndjson=False):
+def property_coverage(schema, counts):
+    """Report one row per declared property, even if it never occurred."""
+    fields = {}
+
+    def visit(spec, path):
+        required = set(spec.get("required", []))
+        for name, child in spec.get("properties", {}).items():
+            field = pointer(path + "/properties", name)
+            row = counts[field]
+            absent = counts[path]["objects"] - row["present"]
+            fields[field] = {
+                "required": name in required,
+                "present": row["present"],
+                "absent": absent,
+                "null": row["null"],
+                "failed": row["failed"] + (absent if name in required else 0),
+            }
+            visit(child, field)
+        if "items" in spec:
+            visit(spec["items"], path + "/items")
+
+    visit(schema, "")
+    return dict(sorted(fields.items()))
+
+
+def audit(schema, source, ndjson=False, *, coverage=False):
     check_schema(schema)
     records = [(index, line) for index, line in enumerate(source.split("\n"), 1)
                if line.strip()] if ndjson else [(1, source)]
     if not records:
         raise ParseError("NDJSON input has no nonblank records")
+    counts = defaultdict(Counter) if coverage else None
     rows = []
     for number, text in records:
         try:
-            findings = validate(parse_json(text), schema)
+            findings = validate(parse_json(text), schema, counts=counts)
         except ParseError as error:
             findings = [{"path": "", "code": "json", "message": str(error)}]
         rows.append({"record": number, "valid": not findings, "findings": findings})
     passed = sum(row["valid"] for row in rows)
-    return {"records": len(rows), "passed": passed, "failed": len(rows) - passed,
-            "findings": sum(len(row["findings"]) for row in rows),
-            "results": rows}
+    report = {"records": len(rows), "passed": passed, "failed": len(rows) - passed,
+              "findings": sum(len(row["findings"]) for row in rows),
+              "results": rows}
+    if coverage:
+        report["coverage"] = property_coverage(schema, counts)
+    return report
 
 
 def render(report, limit):
@@ -231,6 +271,12 @@ def render(report, limit):
             break
     if report["findings"] > shown:
         lines.append(f'{report["findings"] - shown} more finding(s); use --json for details.')
+    if "coverage" in report:
+        lines.append("Property coverage (contract pointers):")
+        for field, counts in report["coverage"].items():
+            kind = "required" if counts["required"] else "optional"
+            lines.append(f'{json.dumps(field)} ({kind}): present={counts["present"]} '
+                         f'absent={counts["absent"]} null={counts["null"]} failed={counts["failed"]}')
     return "\n".join(lines)
 
 
@@ -240,13 +286,14 @@ def main(argv=None):
     parser.add_argument("responses", help="file of saved generation outputs")
     parser.add_argument("--ndjson", action="store_true", help="one response per nonblank line")
     parser.add_argument("--json", action="store_true", help="emit full machine-readable report")
+    parser.add_argument("--coverage", action="store_true", help="include property counts by contract path")
     parser.add_argument("--max-findings", type=int, default=20, help="human output limit")
     args = parser.parse_args(argv)
     if args.max_findings < 0:
         parser.error("--max-findings must be nonnegative")
     try:
         schema = parse_json(read_text(args.schema))
-        report = audit(schema, read_text(args.responses), args.ndjson)
+        report = audit(schema, read_text(args.responses), args.ndjson, coverage=args.coverage)
     except (ContractError, ParseError, OSError, UnicodeError, RecursionError) as error:
         # Encode user-controlled schema paths and keyword names before terminal output.
         message = str(error) if type(error) in (ContractError, ParseError) else type(error).__name__

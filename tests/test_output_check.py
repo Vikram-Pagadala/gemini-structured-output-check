@@ -13,6 +13,56 @@ SCHEMA = json.loads((ROOT / "examples/contract.json").read_text())
 
 
 class ContractTests(unittest.TestCase):
+    def test_optional_coverage(self):
+        schema = {
+            "type": "object",
+            "required": ["id"],
+            "properties": {
+                "tag": {"type": ["string", "null"]},
+                "id": {"type": "integer"},
+                "note": {"type": "string"},
+            },
+        }
+        lines = ['{"id":1,"tag":"private example"}', '{"id":2,"tag":null}',
+                 '{"id":3,"tag":9}', '{}', 'invalid', 'null']
+        source = "\n".join(lines)
+        report = audit(schema, source, True, coverage=True)
+        counts = report.pop("coverage")
+        self.assertEqual(report, audit(schema, source, True))
+        self.assertEqual(list(counts), ["/properties/id", "/properties/note", "/properties/tag"])
+        self.assertEqual(counts["/properties/tag"], {
+            "required": False, "present": 3, "absent": 1, "null": 1, "failed": 1,
+        })
+        self.assertEqual(counts["/properties/note"]["absent"], 4)
+        self.assertTrue(counts["/properties/id"]["required"])
+        self.assertEqual(counts["/properties/id"]["failed"], 1)
+        self.assertNotIn("private example", json.dumps(counts))
+        reverse = audit(schema, "\n".join(reversed(lines)), True, coverage=True)
+        self.assertEqual(json.dumps(counts), json.dumps(reverse["coverage"]))
+
+    def test_nested_coverage_per_containing_object(self):
+        item = {"type": "object", "properties": {"a/b~": {"type": "integer"}}}
+        schema = {"type": "object", "properties": {
+            "rows": {"type": "array", "items": item},
+        }}
+        source = '{}\n{"rows":[{"a/b~":null},{},{"a/b~":true}]}\n{"rows":[]}'
+        counts = audit(schema, source, True, coverage=True)["coverage"]
+        self.assertEqual(counts["/properties/rows/items/properties/a~1b~0"], {
+            "required": False, "present": 2, "absent": 1, "null": 1, "failed": 2,
+        })
+        self.assertEqual(counts["/properties/rows"]["failed"], 1)
+
+    def test_coverage_cli(self):
+        args = [sys.executable, str(ROOT / "output_check.py"), str(ROOT / "examples/contract.json"),
+                str(ROOT / "examples/batch.ndjson"), "--ndjson", "--coverage"]
+        human = subprocess.run(args, text=True, capture_output=True)
+        machine = subprocess.run([*args, "--json"], text=True, capture_output=True)
+        self.assertEqual((human.returncode, machine.returncode), (1, 1))
+        self.assertIn('"/properties/assigned_to"', human.stdout)
+        self.assertNotIn("A001", human.stdout + machine.stdout)
+        field = json.loads(machine.stdout)["coverage"]["/properties/assigned_to"]
+        self.assertEqual(field["absent"], 3)
+
     def test_clean(self):
         report = audit(SCHEMA, (ROOT / "examples/passing.json").read_text())
         self.assertEqual((report["passed"], report["findings"]), (1, 0))
